@@ -61,6 +61,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, local_to_utc, normalize_symbol, profile, session as profile_session, to_local, trading_day as profile_trading_day
+
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 PAUSE = 0.5      # seconds between requests to the free endpoint
 BACKOFF = 5.0    # seconds before the one retry after an HTTP 429
@@ -70,6 +73,19 @@ HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"no_entries_before": "09:45", "no_entries_after": "15:30"}
 EPOCH = datetime.datetime(1970, 1, 1)
+ACTIVE_MARKET = "us"
+ACTIVE_PROFILE = profile("us")
+
+def configure_market(value):
+    global ACTIVE_MARKET, ACTIVE_PROFILE
+    try:
+        ACTIVE_PROFILE = profile(value)
+    except MarketError as e:
+        raise EntryError(str(e))
+    ACTIVE_MARKET = ACTIVE_PROFILE["id"]
+
+def market_zone():
+    return "ET" if ACTIVE_MARKET == "us" else ACTIVE_PROFILE["timezone"]
 
 NYSE_HOLIDAYS = {
     "2026-01-01": "New Year's Day",
@@ -128,10 +144,12 @@ def eastern_offset(utc):
 
 
 def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
+    return (utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))) if ACTIVE_MARKET == "us" else to_local(utc, ACTIVE_MARKET)
 
 
 def eastern_to_utc(local):
+    if ACTIVE_MARKET != "us":
+        return local_to_utc(local, ACTIVE_MARKET)
     for off in (-4, -5):
         utc = local - datetime.timedelta(hours=off)
         if eastern_offset(utc) == off:
@@ -170,7 +188,7 @@ def parse_now(text):
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise EntryError('--now wants a New York time like "2026-10-19 10:15" (or ...Z for UTC)')
+        raise EntryError('--now wants a market-local time like "2026-10-19 10:15" (or ...Z for UTC)')
     if dt.tzinfo is None:
         return eastern_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
@@ -179,7 +197,7 @@ def parse_now(text):
 def parse_hhmm(text, what):
     m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(text))
     if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-        raise EntryError("%s wants a New York time like 15:30, not %r" % (what, text))
+        raise EntryError("%s wants a market-local time like 15:30, not %r" % (what, text))
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
@@ -199,7 +217,9 @@ def ampm(t):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
+    """(is_trading_day, reason) for the active market."""
+    if ACTIVE_MARKET != "us":
+        return profile_trading_day(d, ACTIVE_MARKET)
     if d.weekday() >= 5:
         return False, "weekend"
     name = NYSE_HOLIDAYS.get(d.isoformat())
@@ -213,6 +233,8 @@ def session(d):
     ok, _ = trading_day(d)
     if not ok:
         return None
+    if ACTIVE_MARKET != "us":
+        return profile_session(ACTIVE_MARKET)
     return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
 
 
@@ -220,15 +242,28 @@ def next_open(d):
     nd = d + datetime.timedelta(days=1)
     for _ in range(15):
         if session(nd):
-            return "%s 09:30" % nd.isoformat()
+            return "%s %s" % (nd.isoformat(), hm(session(nd)[0]))
         nd += datetime.timedelta(days=1)
     return None
 
 
 # ---------------------------------------------------------------- Yahoo
 
+def canonical_symbol(sym):
+    if ACTIVE_MARKET == "us":
+        return str(sym).upper()
+    try:
+        return normalize_symbol(sym, ACTIVE_MARKET)
+    except MarketError as e:
+        raise EntryError(str(e))
+
 def yahoo_symbol(sym):
-    return sym.upper().replace(".", "-")
+    if ACTIVE_MARKET == "us":
+        return sym.upper().replace(".", "-")
+    try:
+        return normalize_symbol(sym, ACTIVE_MARKET)
+    except MarketError as e:
+        raise EntryError(str(e))
 
 
 def chart_path(sym, rng, interval):
@@ -425,22 +460,22 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
            "interval": interval, "or_minutes": or_minutes, "now": local.strftime("%Y-%m-%d %H:%M:%S"), "status": "waiting",
            "phase": "", "reason": "", "opening_range": None, "level": None, "trigger": None,
            "last": None, "forming": None, "min_volume_x": min_volume_x,
-           "prev_close": chart.get("prev_close"), "calendar_known": day.year in CALENDAR_YEARS, "_bars": []}
+           "prev_close": chart.get("prev_close"), "market": ACTIVE_MARKET, "currency": ACTIVE_PROFILE["currency"], "timezone": ACTIVE_PROFILE["timezone"], "data_status": "unofficial, potentially delayed", "calendar_known": (day.year in CALENDAR_YEARS) if ACTIVE_MARKET == "us" else day.year == 2026, "_bars": []}
     dt = chart.get("data_time")
     res["data_time"] = to_eastern(utc_of(dt)).strftime("%Y-%m-%d %H:%M:%S") if dt else None
     ok, why = trading_day(day)
     if not ok:
-        res.update(status="no-data", phase="closed", reason="the NYSE is closed today (%s)" % why,
+        res.update(status="no-data", phase="closed", reason="the %s market is closed today (%s)" % (ACTIVE_PROFILE["label"], why),
                    next_open=next_open(day))
         return res
     o, c = session(day)
     open_dt = datetime.datetime.combine(day, o)
     close_dt = datetime.datetime.combine(day, c)
-    early = c != CLOSE
+    early = ACTIVE_MARKET == "us" and c != CLOSE
     before = datetime.datetime.combine(day, parse_hhmm(cfg["no_entries_before"], "no_entries_before"))
     cutoff = early_cutoff(day, parse_hhmm(cfg["no_entries_after"], "no_entries_after"), close_dt)
     or_end = open_dt + datetime.timedelta(minutes=or_minutes)
-    res.update(opens=hm(o), closes=hm(c), early_close=NYSE_EARLY_CLOSE.get(day.isoformat()),
+    res.update(opens=hm(o), closes=hm(c), early_close=NYSE_EARLY_CLOSE.get(day.isoformat()) if ACTIVE_MARKET == "us" else None,
                no_entries_before=hm(before), no_entries_after=hm(cutoff))
 
     by_slot = {}
@@ -475,8 +510,12 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     res["bars_closed"] = len(bars)
 
     if local < open_dt:
-        res.update(phase="pre-open", reason="the NYSE opens at 9:30%s" % (
+        res.update(phase="pre-open", reason="the %s market opens at %s%s" % (ACTIVE_PROFILE["label"], short(open_dt),
             " and the %d-minute range is set at %s" % (or_minutes, short(or_end)) if setup == "orb" else ""))
+        return res
+
+    if ACTIVE_MARKET != "us" and local >= close_dt:
+        res.update(status="expired", phase="closed", reason="the %s regular session closed at %s; no Indian entry is actionable outside market hours" % (ACTIVE_PROFILE["label"], short(close_dt)))
         return res
 
     or_bars = [b for b in bars if b["slot"] < n_or]
@@ -807,7 +846,7 @@ def _load(a, sym, now):
 def cmd_check(a):
     cfg = read_config(a.config)
     opts = _opts(a, cfg)
-    sym = a.symbol.upper()
+    sym = canonical_symbol(a.symbol)
     chart, now = _load(a, sym, parse_now(a.now) if a.now else None)
     res = evaluate(chart, now, **opts)
     if a.write:
@@ -825,7 +864,7 @@ def cmd_check(a):
 def cmd_watch(a):
     cfg = read_config(a.config)
     opts = _opts(a, cfg)
-    sym = a.symbol.upper()
+    sym = canonical_symbol(a.symbol)
     if a.every <= 0:
         raise EntryError("--every must be above 0 seconds")
     start = parse_now(a.now) if a.now else None
@@ -876,7 +915,7 @@ def cmd_watchlist(a):
     now = parse_now(a.now) if a.now else None
     rows = []
     for i, h in enumerate(hits):
-        sym = str(h["symbol"]).upper()
+        sym = canonical_symbol(h["symbol"])
         o = dict(opts)
         if a.setup == "level" and o["level"] is None:
             o["level"] = h.get("level")
@@ -917,12 +956,13 @@ def main(argv=None):
 
     def common(p):
         p.add_argument("--setup", choices=["orb", "level"], default="orb")
+        p.add_argument("--market", choices=["us", "nse", "bse"], default="us", help="market profile (default: us)")
         p.add_argument("--or-minutes", type=int, default=15, help="opening range length (default 15)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="v2: buy only")
-        p.add_argument("--now", help='pretend it is this New York time, e.g. "2026-10-19 10:15"')
+        p.add_argument("--now", help='pretend it is this market-local time, e.g. "2026-10-19 10:15"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
         p.add_argument("--config", default="trader/config.json")
 
@@ -936,7 +976,7 @@ def main(argv=None):
     p.add_argument("symbol")
     common(p)
     p.add_argument("--every", type=float, default=30, help="seconds between polls while Yahoo is behind")
-    p.add_argument("--until", help="stop at this New York time (HH:MM)")
+    p.add_argument("--until", help="stop at this market-local time (HH:MM)")
     p.add_argument("--out", default="trader/entry.json", help="where a trigger is written")
     p = sub.add_parser("watchlist", help="check every hit in trader/watchlist.json")
     common(p)
@@ -947,6 +987,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
+        configure_market(a.market)
         return {"check": cmd_check, "watch": cmd_watch, "watchlist": cmd_watchlist}[a.cmd](a)
     except EntryError as e:
         print("entry.py: %s" % e, file=sys.stderr)

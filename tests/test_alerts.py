@@ -449,6 +449,38 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no rules", err)
 
+    def test_india_nse_bse_clock_and_evaluate(self):
+        nse_cfg = os.path.join(os.path.dirname(self.rules), "nse_cfg.json")
+        with open(nse_cfg, "w") as fh:
+            json.dump({"market": "nse", "currency": "INR", "timezone": "Asia/Kolkata", "paper": True}, fh)
+        code, text, _ = run(["clock", "--config", nse_cfg, "--now", "2026-10-19 10:00", "--json"])
+        self.assertEqual(code, 0)
+        st = json.loads(text)
+        self.assertTrue(st["open"])
+        self.assertEqual(st["market"], "nse")
+
+        # Evaluate INR price alert and opening bell
+        now_utc = alerts.parse_now("2026-10-19 10:00", market="nse")
+        rules = [
+            {"id": "bell", "type": "opening_bell"},
+            {"id": "rel-stop", "type": "stop", "symbol": "RELIANCE.NS", "price": 2450.0},
+        ]
+        quotes = {"RELIANCE.NS": {"price": 2440.0, "prev_close": 2500.0}}
+        rings, _ = alerts.evaluate(rules, quotes, st, {}, now_utc, market="nse", currency="INR")
+        self.assertEqual(len(rings), 2)
+        self.assertIn("NSE is open", rings[0]["message"])
+        self.assertIn("IST", rings[0]["message"])
+        self.assertIn("Rs.2,440", rings[1]["message"])
+        self.assertNotIn("$", rings[1]["message"])
+
+    def test_invalid_market_symbol_combination_rejected(self):
+        with self.assertRaises(alerts.AlertError):
+            alerts.validate({"id": "bad", "type": "below", "symbol": "AAPL.BO", "price": 100}, market="nse")
+        with self.assertRaises(alerts.AlertError):
+            alerts.validate({"id": "bad2", "type": "below", "symbol": "RELIANCE.NS", "price": 100}, market="bse")
+        with self.assertRaises(alerts.AlertError):
+            alerts.validate({"id": "bad3", "type": "below", "symbol": "RELIANCE.NS", "price": 100}, market="us")
+
 
 if __name__ == "__main__":
     unittest.main()

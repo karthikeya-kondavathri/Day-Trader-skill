@@ -66,6 +66,11 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, normalize_symbol, profile_from_config, session as market_session, to_local, trading_day as market_trading_day
+from trader_common.money import amount
 
 DEFAULTS = {
     "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000,
@@ -127,6 +132,39 @@ EARLY = datetime.time(13, 0)
 class RiskError(Exception):
     pass
 
+
+def market_config(cfg):
+    """Validate a profile and map INR limits to legacy internal limit names."""
+    c = dict(cfg or {})
+    try:
+        p = profile_from_config(c)
+    except MarketError as e:
+        raise RiskError(str(e))
+    c["market"], c["currency"] = p["id"], p["currency"]
+    if p["currency"] == "INR":
+        for name in ("max_order", "min_order", "max_loss_per_trade", "max_daily_loss"):
+            key = name + "_inr"
+            if key in c:
+                c[name + "_usd"] = c[key]
+    return c, p
+
+
+def market_window_check(now_local, cfg, p):
+    if p["id"] == "us":
+        return window_check(now_local, cfg)
+    before, after = hhmm(cfg.get("no_entries_before"), "no_entries_before"), hhmm(cfg.get("no_entries_after"), "no_entries_after")
+    day, time = now_local.date(), now_local.time().replace(second=0, microsecond=0)
+    ok, why = market_trading_day(day, p["id"])
+    if not ok:
+        return ["window: the market is closed today (%s)" % why], []
+    opens, closes = market_session(p["id"])
+    if time < opens or time >= closes:
+        return ["window: the market is closed (regular session is %s to %s %s)" % (opens.strftime("%H:%M"), closes.strftime("%H:%M"), p["timezone"])], []
+    if before and time < before:
+        return ["window: no new entries before %s %s" % (before.strftime("%H:%M"), p["timezone"])], []
+    if after and time > after:
+        return ["window: no new entries after %s %s" % (after.strftime("%H:%M"), p["timezone"])], []
+    return [], []
 
 # ---------------------------------------------------------------- time (New York, no tz files)
 
@@ -283,12 +321,15 @@ def _f(x):
 
 
 def money(x):
-    return "$" + "{:,.2f}".format(float(x)).replace(".00", "")
+    return "$" + "{:,.2f}".format(amount(x, "USD")).replace(".00", "")
 
 
 def _cent(x):
-    """A price to the cent, half up (366.475 -> 366.48)."""
-    return int(float(x) * 100 + 0.5 + 1e-9) / 100.0
+    """A price to the cent, half up (366.475 -> 366.48), using Decimal."""
+    try:
+        return float(Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError):
+        return None
 
 
 def _p(x):
@@ -377,10 +418,25 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    c, market = market_config(c)
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
-    now_et = to_eastern(now_utc)
+    now_et = to_eastern(now_utc) if market["id"] == "us" else to_local(now_utc, market["id"])
     today = today or now_et.date().isoformat()
+    for order in orders:
+        order_market = str(order.get("market") or (order.get("plan") or {}).get("market") or market["id"]).lower()
+        if order_market != market["id"]:
+            raise RiskError("order market %s does not match config market %s" % (order_market, market["id"]))
+        actual = str(order.get("currency") or (order.get("plan") or {}).get("currency") or market["currency"]).upper()
+        if actual != market["currency"]:
+            raise RiskError("order currency %s does not match %s market currency %s" % (actual, market["label"], market["currency"]))
+        if market["id"] != "us":
+            try:
+                expected = normalize_symbol(order.get("symbol"), market["id"])
+            except MarketError as e:
+                raise RiskError(str(e))
+            if str(order.get("symbol")).upper() != expected:
+                raise RiskError("order symbol must be canonical for %s: %s" % (market["label"], expected))
     acct, top_warn = account(c, portfolio, prices)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
     done_today = placed_today(state, today)
@@ -395,7 +451,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         else:
             loss_today += ml
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
-    win_reasons, win_warns = window_check(now_et, c)
+    win_reasons, win_warns = market_window_check(now_et, c, market)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
     seen = set()
     results = []
@@ -479,7 +535,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                "(\"allow_options\": false)" % sym)
             else:
                 warns.append("option order: options can lose 100%% of what you pay")
-        elif sym and ("/" in sym or not TICKER.match(sym)):
+        elif sym and market["id"] == "us" and ("/" in sym or not TICKER.match(sym)):
             reasons.append("asset: %s does not look like a US stock or ETF ticker; "
                            "this pack trades stocks and ETFs only" % sym)
 

@@ -52,6 +52,9 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, normalize_symbol, profile, to_local
+
 YAHOO = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=US&lang=en-US"
 CHART = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=5m"
 SEC_FEED = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=%s&type=%s"
@@ -60,6 +63,25 @@ TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 PLACEHOLDER = "you@example.com"
 BROWSER_UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 KEEP_DAYS = 30
+ACTIVE_MARKET = "us"
+ACTIVE_PROFILE = profile("us")
+
+def configure_market(value):
+    global ACTIVE_MARKET, ACTIVE_PROFILE
+    try:
+        ACTIVE_PROFILE = profile(value)
+    except MarketError as e:
+        raise NewsError(str(e))
+    ACTIVE_MARKET = ACTIVE_PROFILE["id"]
+
+def canonical_symbol(value):
+    if ACTIVE_MARKET == "us":
+        return str(value).upper()
+    try:
+        return normalize_symbol(value, ACTIVE_MARKET)
+    except MarketError as e:
+        raise NewsError(str(e))
+
 MOVE_PCT = 3.0  # a stock this far from yesterday's close is flagged as moving
 
 ITEMS_8K = {
@@ -113,7 +135,7 @@ def to_eastern(utc):
     """Aware or naive UTC -> naive New York wall-clock time."""
     if utc.tzinfo is not None:
         utc = utc.astimezone(_dt.timezone.utc)
-    return utc.replace(tzinfo=None) + _dt.timedelta(hours=eastern_offset(utc))
+    return utc.replace(tzinfo=None) + _dt.timedelta(hours=eastern_offset(utc)) if ACTIVE_MARKET == "us" else to_local(utc, ACTIVE_MARKET)
 
 
 # ---------------------------------------------------------------- inputs
@@ -125,18 +147,26 @@ def load_json(path):
     return None
 
 
+def validate_market_metadata(doc, source):
+    if doc.get("market") and doc.get("market") != ACTIVE_MARKET:
+        raise NewsError("%s market %s does not match --market %s" % (source, doc.get("market"), ACTIVE_MARKET))
+    if doc.get("currency") and doc.get("currency") != ACTIVE_PROFILE["currency"]:
+        raise NewsError("%s currency %s does not match --market %s" % (source, doc.get("currency"), ACTIVE_MARKET))
+
 def watch_from_files(portfolio="trader/portfolio.json", watchlist="trader/watchlist.json",
                      plan="trader/plan.json"):
     """{ticker: name or None}: the scanner's hits, the planned trade and your holdings."""
     out = {}
     wl = load_json(watchlist) or {}
+    validate_market_metadata(wl, watchlist)
     for h in wl.get("hits", []):
         sym = h.get("symbol") or h.get("ticker")
         if sym:
-            out[sym.upper()] = h.get("name")
+            out[canonical_symbol(sym)] = h.get("name")
     pl = load_json(plan) or {}
+    validate_market_metadata(pl, plan)
     if pl.get("symbol"):
-        out.setdefault(pl["symbol"].upper(), pl.get("name"))
+        out.setdefault(canonical_symbol(pl["symbol"]), pl.get("name"))
     pf = load_json(portfolio) or {}
     for p in pf.get("positions", []):
         sym = p.get("ticker") or p.get("symbol")
@@ -192,7 +222,9 @@ class Fetcher(object):
 
 
 def yahoo_symbol(ticker):
-    return ticker.upper().replace(".", "-")
+    if ACTIVE_MARKET == "us":
+        return str(ticker).upper().replace(".", "-")
+    return canonical_symbol(ticker)
 
 
 def cik_map(fetcher, state):
@@ -386,7 +418,7 @@ def collect(fetcher, watch, state, sec=True, forms=("8-K",), count=10, errors=No
             items += parse_rss(fetcher.get(YAHOO % yahoo_symbol(t), "yahoo-%s.xml" % t), t)
         except NewsError as exc:
             errors.append("headlines for %s: %s" % (t, exc))
-    if sec:
+    if sec and ACTIVE_MARKET == "us":
         try:
             ciks = cik_map(fetcher, state)
         except NewsError as exc:
@@ -405,6 +437,8 @@ def collect(fetcher, watch, state, sec=True, forms=("8-K",), count=10, errors=No
                     items += parse_sec_atom(data, t)
                 except NewsError as exc:
                     errors.append("SEC %s for %s: %s" % (form, t, exc))
+    if sec and ACTIVE_MARKET != "us":
+        errors.append("SEC filings unavailable for %s symbols; Yahoo headlines were still checked" % ACTIVE_PROFILE["label"])
     return items
 
 
@@ -481,6 +515,7 @@ def _json_ready(items):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tickers", nargs="*", help="default: watchlist + plan + portfolio")
+    ap.add_argument("--market", choices=["us", "nse", "bse"], default="us", help="market profile (default: us)")
     ap.add_argument("--portfolio", default="trader/portfolio.json")
     ap.add_argument("--watchlist", default="trader/watchlist.json")
     ap.add_argument("--plan", default="trader/plan.json")
@@ -499,12 +534,21 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
+    try:
+        configure_market(args.market)
+    except NewsError as exc:
+        print("news: %s" % exc, file=sys.stderr)
+        return 2
     if args.tickers:
-        watch = {t.upper(): None for t in args.tickers}
+        watch = {canonical_symbol(t): None for t in args.tickers}
         known = watch_from_files(args.portfolio, args.watchlist, args.plan)
         watch.update({t: known[t] for t in watch if known.get(t)})
     else:
-        watch = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        try:
+            watch = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        except NewsError as exc:
+            print("news: %s" % exc, file=sys.stderr)
+            return 2
     if not watch:
         print("news: no tickers. Pass --tickers, or run /trader-scanner first (it writes "
               "trader/watchlist.json).", file=sys.stderr)

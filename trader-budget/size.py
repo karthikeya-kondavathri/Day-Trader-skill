@@ -55,8 +55,13 @@ import argparse
 import datetime
 import json
 import math
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, normalize_symbol, profile_from_config, to_local
+from trader_common.money import MoneyError, amount, require_currency
 
 # v2 defaults: the contract's config.example.json. Missing keys fall back to these.
 DEFAULTS = {
@@ -171,6 +176,16 @@ def load_config(path):
     cfg = dict(DEFAULTS)
     if path and os.path.exists(path):
         cfg.update(read_json(path, "config"))
+    try:
+        p = profile_from_config(cfg)
+    except MarketError as e:
+        raise SizeError(str(e))
+    cfg["market"], cfg["currency"] = p["id"], p["currency"]
+    if p["currency"] == "INR":
+        for name in ("max_order", "min_order", "max_loss_per_trade", "max_daily_loss"):
+            key = name + "_inr"
+            if key in cfg:
+                cfg[name + "_usd"] = cfg[key]
     return cfg
 
 
@@ -267,17 +282,23 @@ def fresh_price(doc, sym, now_utc, minutes=FRESH_MINUTES):
 
 # ---------------------------------------------------------------- money helpers
 
+def _d(x, what="amount"):
+    try:
+        return Decimal(str(x))
+    except (InvalidOperation, ValueError):
+        raise SizeError("%s is not a number: %r" % (what, x))
+
 def round_cent(x):
-    """Round a price to the cent (half up)."""
-    return math.floor(float(x) * 100 + 0.5 + EPS) / 100.0
+    """Round a price to the cent (half up) using Decimal."""
+    return float(_d(x).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def shares_for(usd, per_share):
-    """Whole shares that fit in usd at per_share, in exact integer cents."""
-    u, p = int(round(float(usd) * 100)), int(round(float(per_share) * 100))
+    """Whole shares that fit in an amount at a price, using Decimal."""
+    u, p = _d(usd), _d(per_share)
     if p <= 0 or u <= 0:
         return 0
-    return u // p
+    return int((u / p).to_integral_value(rounding=ROUND_FLOOR))
 
 
 def _price(x):
@@ -774,8 +795,20 @@ def write_orders(path, orders, cfg, source="", now_utc=None):
 
 def run_plan(a, cfg):
     now = parse_now(a.now)
-    today = to_eastern(now).date().isoformat()
+    today = (to_eastern(now) if cfg.get("market") == "us" else to_local(now, cfg.get("market"))).date().isoformat()
     plan = read_json(a.plan, "plan (run trader-exit first, or use --weights for a split)")
+    if plan.get("market") and plan.get("market") != cfg["market"]:
+        raise SizeError("plan market %s does not match config market %s" % (plan.get("market"), cfg["market"]))
+    actual_currency = str((plan or {}).get("currency") or cfg["currency"]).upper()
+    if actual_currency != cfg["currency"]:
+        raise SizeError("plan currency %s does not match config currency %s" % (actual_currency, cfg["currency"]))
+    if cfg.get("market") != "us":
+        try:
+            canonical = normalize_symbol((plan or {}).get("symbol"), cfg["market"])
+        except MarketError as e:
+            raise SizeError(str(e))
+        if str(plan.get("symbol")).upper() != canonical:
+            raise SizeError("plan symbol must be canonical for %s: %s" % (cfg["market"], canonical))
     limit = None
     if a.limit is not None:
         if a.limit == "plan":
@@ -806,6 +839,9 @@ def run_plan(a, cfg):
         cash = _f(pf.get("cash")) if isinstance(pf, dict) else None
     s = size_trade(plan, cfg, a.budget, limit, price, cash, today)
     order = bracket_order(s)
+    if order and cfg.get("market") != "us":
+        order["market"], order["currency"] = cfg["market"], cfg["currency"]
+        order["plan"]["market"], order["plan"]["currency"] = cfg["market"], cfg["currency"]
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
         write_orders(a.write, [order], cfg, src, now)

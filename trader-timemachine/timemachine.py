@@ -78,6 +78,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, local_to_utc, normalize_symbol, profile, session as profile_session, to_local, trading_day as profile_trading_day
+
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 PAUSE = 0.5          # seconds between requests: be polite to free endpoints
 BACKOFF = 5.0        # seconds to wait once after a 429
@@ -95,6 +98,29 @@ COIN_FLIP = 0.05     # verdict thresholds, see the docstring
 STRONG = 0.15
 MANY_NEITHER = 0.40
 EPOCH = datetime.datetime(1970, 1, 1)
+ACTIVE_MARKET = "us"
+ACTIVE_PROFILE = profile("us")
+
+def configure_market(value):
+    global ACTIVE_MARKET, ACTIVE_PROFILE, OPEN_MIN, CLOSE_MIN, SESSION_BARS, EARLY_MIN
+    try:
+        ACTIVE_PROFILE = profile(value)
+    except MarketError as e:
+        raise TMError(str(e))
+    ACTIVE_MARKET = ACTIVE_PROFILE["id"]
+    opens, closes = profile_session(ACTIVE_MARKET) if ACTIVE_MARKET != "us" else (datetime.time(9, 30), datetime.time(16, 0))
+    OPEN_MIN = opens.hour * 60 + opens.minute
+    CLOSE_MIN = closes.hour * 60 + closes.minute
+    SESSION_BARS = (CLOSE_MIN - OPEN_MIN) // 5
+    EARLY_MIN = CLOSE_MIN
+
+def canonical_symbol(value):
+    if ACTIVE_MARKET == "us":
+        return str(value).upper()
+    try:
+        return normalize_symbol(value, ACTIVE_MARKET)
+    except MarketError as e:
+        raise TMError(str(e))
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET, from https://www.nyse.com/markets/hours-calendars (read 2026-10-13)
     "2026-11-27": "day after Thanksgiving",
@@ -128,10 +154,12 @@ def eastern_offset(utc):
 
 
 def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
+    return (utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))) if ACTIVE_MARKET == "us" else to_local(utc, ACTIVE_MARKET)
 
 
 def eastern_to_utc(local):
+    if ACTIVE_MARKET != "us":
+        return local_to_utc(local, ACTIVE_MARKET)
     for off in (-4, -5):
         utc = local - datetime.timedelta(hours=off)
         if eastern_offset(utc) == off:
@@ -187,7 +215,7 @@ def clock24(minutes):
 
 def chart_url(sym, host="query2"):
     return "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=60d&interval=5m" % (
-        host, urllib.parse.quote(sym.upper().replace(".", "-")))
+        host, urllib.parse.quote(canonical_symbol(sym).replace(".", "-") if ACTIVE_MARKET == "us" else canonical_symbol(sym)))
 
 
 def _sleep(seconds):
@@ -544,6 +572,15 @@ def normalize_plan(raw, src="flags"):
         date = datetime.date.fromisoformat(str(raw.get("date") or "")).isoformat()
     except ValueError:
         raise TMError("the plan needs a date like 2026-10-19, got %r" % raw.get("date"))
+    if ACTIVE_MARKET != "us":
+        try:
+            plan_day = datetime.date.fromisoformat(str(raw.get("date") or ""))
+        except ValueError:
+            plan_day = None
+        if plan_day:
+            ok, why = profile_trading_day(plan_day, ACTIVE_MARKET)
+            if not ok:
+                raise TMError("No %s session on %s (%s)" % (ACTIVE_PROFILE["label"], plan_day, why))
     entry, stop, target = (_num(raw.get(k), k) for k in ("entry", "stop", "target"))
     long = side == "buy"
     if long and not stop < entry < target:
@@ -727,6 +764,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
     rule = resolve_rule(plan, entry_day)
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
+    plan_out.update(market=ACTIVE_MARKET, currency=ACTIVE_PROFILE["currency"], timezone=ACTIVE_PROFILE["timezone"], data_status="Yahoo historical data is unofficial and potentially incomplete")
     if rule:
         plan_out["stop_rule"] = rule["stop_rule"]
         history = history_replay(sessions, rule, last, plan["side"])
@@ -915,6 +953,7 @@ def main(argv=None):
 
     def common(p):
         p.add_argument("--plan", default="trader/plan.json", help="the plan from trader-exit")
+        p.add_argument("--market", choices=["us", "nse", "bse"], default="us", help="market profile (default: us)")
         p.add_argument("--symbol", help="or give the plan as flags: ticker")
         p.add_argument("--side", default="buy", choices=["buy", "sell"])
         p.add_argument("--date", help="the plan's day, YYYY-MM-DD (default today, New York)")
@@ -946,6 +985,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
+        configure_market(a.market)
         return {"run": cmd_run, "chart": cmd_chart}[a.cmd](a)
     except TMError as e:
         print("timemachine.py: %s" % e, file=sys.stderr)

@@ -158,6 +158,40 @@ class Cli(unittest.TestCase):
         self.assertEqual(data[0]["result"]["concepts"]["revenue"],
                          ["RevenueFromContractWithCustomerExcludingAssessedTax"])
 
+    def test_india_nse_bse_reports_unavailable_without_fabricating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nse_cfg = os.path.join(tmp, "nse.json")
+            with open(nse_cfg, "w") as fh:
+                json.dump({"market": "nse", "currency": "INR", "timezone": "Asia/Kolkata", "paper": True}, fh)
+            code, out, err = run(["RELIANCE.NS", "--config", nse_cfg, "--offline", DIR])
+            self.assertEqual(code, 2)
+            self.assertEqual(out.strip(), "")
+            self.assertIn("US filers", err)
+            self.assertIn("NSE (INR)", err)
+
+            bse_cfg = os.path.join(tmp, "bse.json")
+            with open(bse_cfg, "w") as fh:
+                json.dump({"market": "bse", "currency": "INR", "timezone": "Asia/Kolkata", "paper": True}, fh)
+            code, _, err = run(["RELIANCE.BO", "--config", bse_cfg, "--offline", DIR])
+            self.assertEqual(code, 2)
+            self.assertIn("BSE (INR)", err)
+
+    def test_invalid_symbol_and_market_currency_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_cfg = os.path.join(tmp, "bad.json")
+            with open(bad_cfg, "w") as fh:
+                json.dump({"market": "nse", "currency": "USD", "timezone": "Asia/Kolkata"}, fh)
+            code, _, err = run(["RELIANCE.NS", "--config", bad_cfg, "--offline", DIR])
+            self.assertEqual(code, 2)
+            self.assertNotIn("Traceback", err)
+
+            us_cfg = os.path.join(tmp, "us.json")
+            with open(us_cfg, "w") as fh:
+                json.dump({"market": "us", "currency": "USD", "timezone": "America/New_York"}, fh)
+            code, _, err = run(["RELIANCE.NS", "--config", us_cfg, "--offline", DIR])
+            self.assertEqual(code, 2)
+            self.assertNotIn("Traceback", err)
+
 
 if __name__ == "__main__":
     unittest.main()

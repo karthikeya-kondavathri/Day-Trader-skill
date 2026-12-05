@@ -50,6 +50,9 @@ import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, local_to_utc, normalize_symbol, profile, session as profile_session, to_local, trading_day as profile_trading_day
+
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 BACKOFF = 5.0
 HOSTS = ("query2", "query1")
@@ -59,6 +62,19 @@ ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 CENT = Decimal("0.01")
 EPOCH = datetime.datetime(1970, 1, 1)
+ACTIVE_MARKET = "us"
+ACTIVE_PROFILE = profile("us")
+
+def configure_market(value):
+    global ACTIVE_MARKET, ACTIVE_PROFILE
+    try:
+        ACTIVE_PROFILE = profile(value)
+    except MarketError as e:
+        raise PlanError(str(e))
+    ACTIVE_MARKET = ACTIVE_PROFILE["id"]
+
+def market_zone():
+    return "ET" if ACTIVE_MARKET == "us" else ACTIVE_PROFILE["timezone"]
 NOTE = "A stop is a plan, not a guarantee: a gap or a fast market can fill past it."
 
 NYSE_HOLIDAYS = {
@@ -115,10 +131,12 @@ def eastern_offset(utc):
 
 
 def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
+    return (utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))) if ACTIVE_MARKET == "us" else to_local(utc, ACTIVE_MARKET)
 
 
 def eastern_to_utc(local):
+    if ACTIVE_MARKET != "us":
+        return local_to_utc(local, ACTIVE_MARKET)
     for off in (-4, -5):
         utc = local - datetime.timedelta(hours=off)
         if eastern_offset(utc) == off:
@@ -147,7 +165,7 @@ def parse_now(text):
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise PlanError('--now wants a New York time like "2026-10-19 10:15" (or ...Z for UTC)')
+        raise PlanError('--now wants a market-local time like "2026-10-19 10:15" (or ...Z for UTC)')
     if dt.tzinfo is None:
         return eastern_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
@@ -185,11 +203,22 @@ def ampm(t):
 
 
 def session(d):
-    """(open_time, close_time) in New York time, or None if closed all day."""
+    """Regular-session times in the active market timezone."""
+    if ACTIVE_MARKET != "us":
+        ok, _ = profile_trading_day(d, ACTIVE_MARKET)
+        return profile_session(ACTIVE_MARKET) if ok else None
     if d.weekday() >= 5 or d.isoformat() in NYSE_HOLIDAYS:
         return None
     return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
 
+
+def canonical_symbol(sym):
+    if ACTIVE_MARKET == "us":
+        return str(sym).upper()
+    try:
+        return normalize_symbol(sym, ACTIVE_MARKET)
+    except MarketError as e:
+        raise PlanError(str(e))
 
 # ---------------------------------------------------------------- money math (Decimal, to the cent)
 
@@ -213,7 +242,7 @@ def floor_cents(x):
 
 
 def money(x):
-    return "$%s" % format(D(x).quantize(CENT), ",f")
+    return ("$" if ACTIVE_PROFILE["currency"] == "USD" else "INR ") + format(D(x).quantize(CENT), ",f")
 
 
 def num(x):
@@ -535,7 +564,7 @@ def gather(a):
             raise PlanError("--symbol needs --entry PRICE")
         if (a.or_high is None) != (a.or_low is None):
             raise PlanError("give both --or-high and --or-low, or neither")
-        info = {"symbol": a.symbol.upper(), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
+        info = {"symbol": canonical_symbol(a.symbol), "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
     else:
@@ -546,8 +575,12 @@ def gather(a):
         if doc.get("status") != "triggered" and a.entry is None:
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
+        if doc.get("market") and doc.get("market") != ACTIVE_MARKET:
+            raise PlanError("entry market %s does not match --market %s" % (doc.get("market"), ACTIVE_MARKET))
+        if doc.get("currency") and doc.get("currency") != ACTIVE_PROFILE["currency"]:
+            raise PlanError("entry currency %s does not match --market %s" % (doc.get("currency"), ACTIVE_MARKET))
         orr = doc.get("opening_range") or {}
-        info = {"symbol": str(doc.get("symbol") or "").upper(), "entry": a.entry if a.entry is not None else doc.get("price"),
+        info = {"symbol": canonical_symbol(doc.get("symbol") or ""), "entry": a.entry if a.entry is not None else doc.get("price"),
                 "setup": a.setup or doc.get("setup") or "orb", "date": a.date or doc.get("date"),
                 "entry_time": a.time or (doc.get("time") if a.entry is None else None),
                 "entry_bar": a.entry_bar if a.entry_bar is not None else (doc.get("bar_index") if a.entry is None else None),
@@ -581,6 +614,10 @@ def build_plan(a, now_utc):
             raise PlanError("date wants YYYY-MM-DD, not %r" % info["date"])
     else:
         day = to_eastern(now_utc).date()
+    if ACTIVE_MARKET != "us":
+        ok, why = profile_trading_day(day, ACTIVE_MARKET)
+        if not ok:
+            raise PlanError("No %s session on %s (%s)" % (ACTIVE_PROFILE["label"], day, why))
     entry_time = parse_clock(info["entry_time"], "the entry time") if info["entry_time"] else None
     atr = atr_n = None
     if stop_rule == "atr":
@@ -597,7 +634,7 @@ def build_plan(a, now_utc):
     if info["or_high"] is not None and info["or_low"] is not None:
         orr = {"high": float(cents(info["or_high"])), "low": float(cents(info["or_low"])),
                "minutes": int(info["or_minutes"] or 15)}
-    plan = {"created_by": "trader-exit", "symbol": info["symbol"], "side": "buy", "date": day.isoformat(),
+    plan = {"created_by": "trader-exit", "market": ACTIVE_MARKET, "currency": ACTIVE_PROFILE["currency"], "timezone": ACTIVE_PROFILE["timezone"], "data_status": "unofficial, potentially delayed", "symbol": info["symbol"], "side": "buy", "date": day.isoformat(),
             "setup": info["setup"], "entry": float(c["entry"]),
             "entry_time": ampm(entry_time) if entry_time else None,
             "entry_bar": info["entry_bar"], "interval": info["interval"], "opening_range": orr,
@@ -677,6 +714,10 @@ def cmd_show(a):
         print("No plan at %s yet. Make one: exit.py plan --write" % a.plan)
         return 1
     plan = read_json(a.plan, "plan")
+    if plan.get("market") and plan.get("market") != ACTIVE_MARKET:
+        raise PlanError("plan market %s does not match --market %s" % (plan.get("market"), ACTIVE_MARKET))
+    if plan.get("currency") and plan.get("currency") != ACTIVE_PROFILE["currency"]:
+        raise PlanError("plan currency %s does not match --market %s" % (plan.get("currency"), ACTIVE_MARKET))
     for k in ("symbol", "date", "entry", "stop", "target", "risk_per_share", "reward_risk", "flat_by"):
         if plan.get(k) is None:
             raise PlanError("%s is missing %r: make a new plan with exit.py plan --write" % (a.plan, k))
@@ -697,6 +738,7 @@ def main(argv=None):
     p = sub.add_parser("plan", help="set the stop and target")
     p.add_argument("--from", dest="from_path", metavar="PATH", help="entry.json to plan from (default trader/entry.json)")
     p.add_argument("--symbol")
+    p.add_argument("--market", choices=["us", "nse", "bse"], default="us", help="market profile (default: us)")
     p.add_argument("--entry", type=float, help="entry price (or a plan-ahead price with --from)")
     p.add_argument("--or-high", type=float)
     p.add_argument("--or-low", type=float)
@@ -718,6 +760,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("show", help="print the current plan")
     p.add_argument("--plan", default="trader/plan.json")
+    p.add_argument("--market", choices=["us", "nse", "bse"], default="us")
     p.add_argument("--now")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -725,6 +768,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
+        configure_market(a.market)
         return {"plan": cmd_plan, "show": cmd_show}[a.cmd](a)
     except PlanError as e:
         print("exit.py: %s" % e, file=sys.stderr)

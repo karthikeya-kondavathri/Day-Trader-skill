@@ -79,6 +79,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import MarketError, local_to_utc, normalize_symbol, profile, session as profile_session, to_local, trading_day as profile_trading_day
+
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
 YAHOO_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
 NASDAQ_FILES = ("nasdaqlisted.txt", "otherlisted.txt")
@@ -92,6 +95,25 @@ MAX_CONFIRM = 200   # stage-2 v8 charts per orb scan, most traded first
 MIN_DAILY_BARS = 30
 DEFAULT_UNIVERSE = "trader/universe.txt"
 NOTE = "A scan is a list of charts that match a rule, not a list of stocks to buy."
+DATA_NOTE = "Yahoo Finance data is unofficial and may be delayed."
+ACTIVE_MARKET = "us"
+ACTIVE_PROFILE = profile("us")
+
+
+def configure_market(value):
+    global ACTIVE_MARKET, ACTIVE_PROFILE
+    try:
+        ACTIVE_PROFILE = profile(value)
+    except MarketError as e:
+        raise ScanError(str(e))
+    ACTIVE_MARKET = ACTIVE_PROFILE["id"]
+
+
+def to_market(utc):
+    return to_eastern(utc) if ACTIVE_MARKET == "us" else to_local(utc, ACTIVE_MARKET)
+
+def market_zone():
+    return "ET" if ACTIVE_MARKET == "us" else ACTIVE_PROFILE["timezone"]
 
 NYSE_HOLIDAYS = {
     "2026-01-01": "New Year's Day",
@@ -172,22 +194,21 @@ def eastern_to_utc(local):
 
 def ts_to_eastern(ts):
     """Unix seconds -> naive New York time. Never uses the machine's time zone."""
-    return to_eastern(datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=int(ts)))
+    return to_market(datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=int(ts)))
 
 
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
+    """ISO time -> naive UTC. Naive input uses the active market timezone."""
     if not text:
         return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
     t = text.strip().replace("Z", "+00:00")
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise ScanError('--now wants a time like "2026-10-19 10:15" (New York) or ...Z (UTC)')
+        raise ScanError('--now wants a time like "2026-10-19 10:15" (market time) or ...Z (UTC)')
     if dt.tzinfo is None:
-        return eastern_to_utc(dt)
+        return eastern_to_utc(dt) if ACTIVE_MARKET == "us" else local_to_utc(dt, ACTIVE_MARKET)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
-
 
 def parse_hhmm(text, flag="--at"):
     m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", text or "")
@@ -197,7 +218,9 @@ def parse_hhmm(text, flag="--at"):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
+    """(is_trading_day, reason) for the active market profile."""
+    if ACTIVE_MARKET != "us":
+        return profile_trading_day(d, ACTIVE_MARKET)
     if d.weekday() >= 5:
         return False, "weekend"
     name = NYSE_HOLIDAYS.get(d.isoformat())
@@ -207,10 +230,12 @@ def trading_day(d):
 
 
 def session(d):
-    """(open_time, close_time) in New York time, or None if closed all day."""
+    """Regular-session times in the active market's local time."""
     ok, _ = trading_day(d)
     if not ok:
         return None
+    if ACTIVE_MARKET != "us":
+        return profile_session(ACTIVE_MARKET)
     return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
 
 
@@ -268,7 +293,13 @@ def yahoo_get(path):
 
 
 def to_yahoo(sym):
-    return sym.upper().replace(".", "-")
+    if ACTIVE_MARKET == "us":
+        value = sym.upper()
+        return value.replace(".", "-")
+    try:
+        return normalize_symbol(sym, ACTIVE_MARKET)
+    except MarketError as e:
+        raise ScanError(str(e))
 
 
 def spark_path(symbols, rng, interval):
@@ -498,7 +529,7 @@ def rsi(closes, n=14):
 def daily_closes(series, now_utc):
     """[(date, close)] of COMPLETE daily bars: null closes dropped, today's bar dropped
     until the session closes, anything dated after the clock dropped."""
-    now = to_eastern(now_utc)
+    now = to_market(now_utc)
     today = now.date()
     s = session(today)
     today_done = s is None or now.time() >= s[1]
@@ -578,14 +609,15 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume):
 # ---------------------------------------------------------------- opening-range breakout
 
 def slot(day, k):
-    return datetime.datetime.combine(day, OPEN) + datetime.timedelta(minutes=BAR_MIN * k)
+    s = session(day)
+    return datetime.datetime.combine(day, s[0] if s else OPEN) + datetime.timedelta(minutes=BAR_MIN * k)
 
 
 def session_bars(series, day, cutoff):
     """5-minute bars of `day` that are complete at `cutoff` (naive New York time),
     on the grid, with a close. Sorted, one per slot."""
     s = session(day)
-    close_t = s[1] if s else CLOSE
+    open_t, close_t = (s if s else (OPEN, CLOSE))
     out = {}
     hs, ls = series.get("h"), series.get("l")
     for i, ts in enumerate(series["t"]):
@@ -595,7 +627,7 @@ def session_bars(series, day, cutoff):
         et = ts_to_eastern(ts)
         if et.date() != day or et.second or et.minute % BAR_MIN:
             continue  # another day, or the live tick off the grid
-        if et.time() < OPEN or et.time() >= close_t:
+        if et.time() < open_t or et.time() >= close_t:
             continue  # pre-market, after hours, the 4:00 PM closing print
         if et + datetime.timedelta(minutes=BAR_MIN) > cutoff:
             continue  # still in progress at the cutoff
@@ -646,7 +678,7 @@ def orb_hit(bars, n_range):
 
 def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
     """-> (day, cutoff naive ET) or raise ScanError with the plain message."""
-    now = to_eastern(now_utc)
+    now = to_market(now_utc)
     day = explicit_day or now.date()
     if or_minutes < BAR_MIN or or_minutes % BAR_MIN or or_minutes > 120:
         raise ScanError("--or-minutes wants a multiple of 5 from 5 to 120 (15 is the classic)")
@@ -782,8 +814,15 @@ def read_symbols(a, offline_syms=None):
         syms = symbols_from_file(path)
     out = []
     for s in syms:
-        if s not in out:
-            out.append(s)
+        if ACTIVE_MARKET == "us":
+            canonical = s
+        else:
+            try:
+                canonical = normalize_symbol(s, ACTIVE_MARKET)
+            except MarketError as e:
+                raise ScanError(str(e))
+        if canonical not in out:
+            out.append(canonical)
     if a.limit:
         out = out[:a.limit]
     if not out:
@@ -832,7 +871,7 @@ def write_json(path, doc):
 
 
 def money(x):
-    return "${:,.2f}".format(x)
+    return ("$" if ACTIVE_PROFILE["currency"] == "USD" else "INR ") + "{:,.2f}".format(x)
 
 
 # ---------------------------------------------------------------- commands
@@ -895,8 +934,8 @@ def cmd_daily(a):
     hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_volume)
     nfailed = len(symbols) - counts["fetched"]
     as_of = ("%s close" % last_date.isoformat()) if last_date else None
-    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "daily",
-           "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "daily", "market": ACTIVE_MARKET, "currency": ACTIVE_PROFILE["currency"],
+           "timezone": ACTIVE_PROFILE["timezone"], "data_status": "unofficial, potentially delayed", "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
            "source": "yahoo", "filters": {"min_price": a.min_price, "min_volume": a.min_volume},
            "note": NOTE, "hits": hits}
     if a.offline:
@@ -906,13 +945,13 @@ def cmd_daily(a):
     if a.json:
         print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
         return 0 if hits else 1
-    local = to_eastern(now)
-    print("Daily scan, %s ET, closes through %s (Yahoo spark, daily closes only)." % (
-        local.strftime("%a %Y-%m-%d %H:%M"), last_date.isoformat() if last_date else "nothing"))
-    print("Fetched %s of %s charts%s. %s passed the liquidity filter ($%s+ and %s+ shares)%s; "
+    local = to_market(now)
+    print("Daily scan, %s %s, closes through %s (Yahoo spark, daily closes only; unofficial and potentially delayed)." % (
+        local.strftime("%a %Y-%m-%d %H:%M"), market_zone(), last_date.isoformat() if last_date else "nothing"))
+    print("Fetched %s of %s charts%s. %s passed the liquidity filter (%s%s+ and %s+ shares)%s; "
           "%s scanned." % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
                            (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
-                           "{:,}".format(counts["fetched"] - counts["illiquid"]), _n(a.min_price),
+                           "{:,}".format(counts["fetched"] - counts["illiquid"]), "$" if ACTIVE_PROFILE["currency"] == "USD" else "INR ", _n(a.min_price),
                            "{:,}".format(a.min_volume),
                            (", %d had under %d days" % (counts["short"], MIN_DAILY_BARS)) if counts["short"] else "",
                            "{:,}".format(counts["scanned"])))
@@ -961,7 +1000,7 @@ def cmd_orb(a):
     symbols = read_symbols(a, offline_syms)
     confirm = None
     if not a.offline:
-        today = to_eastern(parse_now(None)).date()
+        today = to_market(parse_now(None)).date()
         if (today - day).days > 6:
             raise ScanError("Yahoo's free 5-minute history is short: replay %s with --offline" % day.isoformat())
         rng = "1d" if day == today else "5d"
@@ -982,9 +1021,9 @@ def cmd_orb(a):
     failed = dict(failed or {})
     failed.update(failed2)
     nfailed = len([s for s in symbols if s in failed])
-    as_of = "%s %s ET" % (day.isoformat(), cutoff.strftime("%H:%M"))
-    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "orb",
-           "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
+    as_of = "%s %s" % (day.isoformat(), cutoff.strftime("%H:%M")) + (" ET" if ACTIVE_MARKET == "us" else " " + ACTIVE_PROFILE["timezone"])
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "orb", "market": ACTIVE_MARKET, "currency": ACTIVE_PROFILE["currency"],
+           "timezone": ACTIVE_PROFILE["timezone"], "data_status": "unofficial, potentially delayed", "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
            "unconfirmed": counts["unconfirmed"], "source": "yahoo", "or_minutes": a.or_minutes,
            "interval": "%dm" % BAR_MIN,
            "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
@@ -995,8 +1034,9 @@ def cmd_orb(a):
     if a.json:
         print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
         return 0 if hits else 1
-    print("Opening-range breakout scan, %s %s ET: %d-minute range (9:30 to %s), 5-minute bars, Yahoo."
-          % (day_label(day), clock_label(cutoff), a.or_minutes, clock_label(slot(day, a.or_minutes // BAR_MIN))))
+    print("Opening-range breakout scan, %s %s %s: %d-minute range (%s to %s), 5-minute bars, Yahoo (unofficial and potentially delayed)."
+          % (day_label(day), clock_label(cutoff), market_zone(), a.or_minutes,
+             clock_label(slot(day, 0)), clock_label(slot(day, a.or_minutes // BAR_MIN))))
     print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows."
           % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
              (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
@@ -1033,6 +1073,7 @@ def main(argv=None):
 
     p = sub.add_parser("universe", help="download Nasdaq Trader's lists -> trader/universe.txt")
     p.add_argument("--out", default=DEFAULT_UNIVERSE)
+    p.add_argument("--market", default="us", choices=["us", "nse", "bse"])
     p.add_argument("--offline", metavar="DIR", help="a folder with nasdaqlisted.txt and otherlisted.txt")
     p.add_argument("--no-write", action="store_true")
     p.add_argument("--pause", type=float, default=PAUSE)
@@ -1041,6 +1082,7 @@ def main(argv=None):
     def common(p, min_price, min_volume):
         g = p.add_mutually_exclusive_group()
         g.add_argument("--symbols", help="comma-separated tickers instead of the universe")
+        p.add_argument("--market", default="us", choices=["us", "nse", "bse"], help="market profile (default: us)")
         g.add_argument("--watchlist", metavar="FILE", help="a watchlist.json (hits) or a text file of tickers")
         p.add_argument("--universe", help="symbol list, one SYMBOL|Name a line (default %s)" % DEFAULT_UNIVERSE)
         p.add_argument("--limit", type=int, help="scan only the first N symbols")
@@ -1070,6 +1112,9 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
+        configure_market(a.market)
+        if a.cmd == "universe" and a.market != "us":
+            raise ScanError("universe downloads Nasdaq Trader files and supports only --market us; pass --symbols for NSE/BSE")
         return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)

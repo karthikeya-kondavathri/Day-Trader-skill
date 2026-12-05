@@ -214,3 +214,29 @@ tests/              unittest suite + offline fixtures
 ```
 
 MIT. Made by [Jake Schincariol](https://opusjake.ai).
+
+## US and India paper-research profiles
+
+The sizing and risk gates support a market profile in `trader/config.json`. The default US
+profile is `"market": "us", "currency": "USD"`; its existing NYSE and NASDAQ
+workflow remains unchanged. For Indian cash equities, copy
+`trader-budget/config.india.example.json` to `trader/config.json` and use
+`"market": "nse"` or `"market": "bse"` with `"currency": "INR"`.
+
+Scanner, entry, and news Yahoo requests preserve Indian exchange suffixes. Indian Yahoo symbols must include their exchange suffix: `RELIANCE.NS` for NSE
+and `500325.BO` for BSE. The shared market layer rejects a wrong suffix and
+risk checks reject an INR/USD mismatch. NSE and BSE regular cash-session
+research is limited to 09:15 to 15:30 Asia/Kolkata. The bundled India calendar
+contains the official 2026 regular-equity closures and fails closed for another
+year until its holiday calendar is updated.
+
+Free data remains research-only. Yahoo Finance endpoints are unofficial,
+may be delayed, rate limited, incomplete, or unavailable. They are never a
+real-time quote feed. For daily reconciliation, download public exchange files
+manually and retain them as offline fixtures. No provider API key, token, or
+paid account is needed or configured.
+
+Every workflow is paper trading only. Keep `"paper": true`; options, margin,
+and short selling remain disabled. No Python module sends a live order. A
+signal, scan, simulation, price, or risk PASS is research output, not financial
+advice or a promise of performance.

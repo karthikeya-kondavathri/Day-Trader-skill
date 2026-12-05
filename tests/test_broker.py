@@ -302,6 +302,70 @@ class Flow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
 
+    def test_nse_and_bse_ticket_currency_formatting(self):
+        for mkt, sym in (("nse", "RELIANCE.NS"), ("bse", "RELIANCE.BO")):
+            with open(self.cfg, "w") as fh:
+                json.dump({"market": mkt, "currency": "INR", "timezone": "Asia/Kolkata", "paper": True}, fh)
+            with open(self.orders, "w") as fh:
+                json.dump({"orders": [{"symbol": sym, "side": "buy", "qty": "2", "type": "limit",
+                                       "limit_price": "2500.50", "time_in_force": "day",
+                                       "stop_loss_stop_price": "2450.00", "take_profit_limit_price": "2600.00",
+                                       "plan": {"max_loss": 101.0}}]}, fh)
+            code, text, _ = run(["show", "--orders", self.orders, "--config", self.cfg,
+                                 "--risk", self.risk, "--state", self.state, "--today", TODAY])
+            self.assertIn("Rs.101", text)
+            self.assertNotIn("$101", text)
+
+    def test_us_ticket_currency_formatting(self):
+        with open(self.cfg, "w") as fh:
+            json.dump({"market": "us", "currency": "USD", "timezone": "America/New_York", "paper": True}, fh)
+        with open(self.orders, "w") as fh:
+            json.dump({"orders": [{"symbol": "AAPL", "side": "buy", "notional": "1250", "type": "market",
+                                   "time_in_force": "day"}]}, fh)
+        code, text, _ = run(["show", "--orders", self.orders, "--config", self.cfg,
+                             "--risk", self.risk, "--state", self.state, "--today", TODAY])
+        self.assertIn("$1,250", text)
+
+    def test_india_and_us_datetime_and_flatten_labels(self):
+        with open(self.cfg, "w") as fh:
+            json.dump({"market": "nse", "currency": "INR", "timezone": "Asia/Kolkata", "paper": True, "flat_by": "15:15"}, fh)
+        with open(self.pf, "w") as fh:
+            json.dump({"cash": 100000, "positions": [{"ticker": "TCS.NS", "shares": 5}]}, fh)
+        code, text, _ = run(["flatten", "--symbol", "TCS.NS", "--orders", self.orders,
+                             "--portfolio", self.pf, "--config", self.cfg, "--now", "2026-10-19 15:00"])
+        self.assertEqual(code, 0)
+        self.assertIn("flat by 15:15 IST", text)
+        self.assertNotIn("New York", text)
+
+        with open(self.cfg, "w") as fh:
+            json.dump({"market": "us", "currency": "USD", "timezone": "America/New_York", "paper": True, "flat_by": "15:55"}, fh)
+        with open(self.pf, "w") as fh:
+            json.dump({"cash": 10000, "positions": [{"ticker": "AAPL", "shares": 5}]}, fh)
+        code, text, _ = run(["flatten", "--symbol", "AAPL", "--orders", self.orders,
+                             "--portfolio", self.pf, "--config", self.cfg, "--now", "2026-10-19 15:40"])
+        self.assertEqual(code, 0)
+        self.assertIn("flat by 15:55 New York", text)
+
+    def test_log_respects_india_config_currency(self):
+        with open(self.cfg, "w") as fh:
+            json.dump({"market": "nse", "currency": "INR", "timezone": "Asia/Kolkata", "paper": True}, fh)
+        os.makedirs(os.path.dirname(self.state), exist_ok=True)
+        with open(self.state, "w") as fh:
+            json.dump({"orders": [{"at": "2026-10-19T10:00:00+05:30", "date": TODAY, "index": 1,
+                                   "status": "placed", "plain": "BUY 2 TCS.NS", "max_loss": 250.0}]}, fh)
+        code, text, _ = run(["log", "--state", self.state, "--config", self.cfg, "--today", TODAY])
+        self.assertEqual(code, 0)
+        self.assertIn("max loss Rs.250", text)
+        self.assertNotIn("$250", text)
+
+    def test_market_currency_mismatch_rejected(self):
+        with open(self.cfg, "w") as fh:
+            json.dump({"market": "nse", "currency": "USD", "timezone": "Asia/Kolkata", "paper": True}, fh)
+        code, _, err = run(["show", "--orders", self.orders, "--config", self.cfg,
+                            "--risk", self.risk, "--state", self.state, "--today", TODAY])
+        self.assertEqual(code, 1)
+        self.assertNotIn("Traceback", err)
+
 
 if __name__ == "__main__":
     unittest.main()

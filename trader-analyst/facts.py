@@ -44,6 +44,11 @@ import datetime as _dt
 import gzip
 import json
 import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from trader_common.market import normalize_symbol, profile_from_config
+from trader_common.money import amount
+import os
 import re
 import sys
 import time
@@ -481,6 +486,31 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not args.tickers and not args.cik:
         ap.print_help()
+        return 2
+    cfg = {}
+    if args.config and os.path.isfile(args.config):
+        try:
+            with open(args.config, encoding="utf-8") as fh:
+                cfg = json.load(fh) or {}
+        except Exception as exc:
+            print("facts: could not read config %s: %s" % (args.config, exc), file=sys.stderr)
+            return 2
+    try:
+        prof = profile_from_config(cfg)
+    except Exception as exc:
+        print("facts: %s" % exc, file=sys.stderr)
+        return 2
+    market = prof["id"]
+    if args.tickers:
+        try:
+            args.tickers = [normalize_symbol(t, market) for t in args.tickers]
+        except ValueError as exc:
+            print("facts: %s" % exc, file=sys.stderr)
+            return 2
+    if market in ("nse", "bse"):
+        print("facts: SEC EDGAR company facts are only available for US filers; no free official "
+              "fundamental data source is available for %s (%s)." % (market.upper(), prof["currency"]),
+              file=sys.stderr)
         return 2
     ua = user_agent(args.user_agent, args.config)
     if not ua and not args.offline:

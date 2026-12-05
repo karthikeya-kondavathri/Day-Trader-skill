@@ -239,4 +239,5 @@ paid account is needed or configured.
 Every workflow is paper trading only. Keep `"paper": true`; options, margin,
 and short selling remain disabled. No Python module sends a live order. A
 signal, scan, simulation, price, or risk PASS is research output, not financial
-advice or a promise of performance.
+advice or a promise of performance.#   D a y - T r a d e r - s k i l l  
+ 
